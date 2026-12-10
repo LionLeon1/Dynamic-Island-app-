@@ -11,8 +11,6 @@ on:
 permissions:
   contents: write
 
-# Si subes una versión más nueva mientras otra aún está compilando,
-# cancela la anterior y compila solo la más reciente.
 concurrency:
   group: build-latest-apk-${{ github.ref }}
   cancel-in-progress: true
@@ -37,7 +35,6 @@ jobs:
           NEWEST_ZIP=""
           NEWEST_ZIP_TS=0
 
-          # Buscar todos los .zip en el repositorio (raíz o subcarpetas)
           while IFS= read -r -d '' zipfile; do
             zip_clean="${zipfile#./}"
             ts=$(git log -1 --format="%ct" -- "$zip_clean" 2>/dev/null || echo 0)
@@ -46,13 +43,11 @@ jobs:
               NEWEST_ZIP_TS="$ts"
               NEWEST_ZIP="$zip_clean"
             elif [ "$ts" -eq "$NEWEST_ZIP_TS" ] && [ -n "$NEWEST_ZIP" ]; then
-              # Si se subieron en el mismo commit, elegir el número de versión más alto (ej: v2 > v1)
               HIGHER=$(printf '%s\n%s\n' "$NEWEST_ZIP" "$zip_clean" | sort -V | tail -n 1)
               NEWEST_ZIP="$HIGHER"
             fi
           done < <(find . -path './.git' -prune -o -type f -iname '*.zip' -print0)
 
-          # Revisar si también existen archivos sueltos del proyecto en la raíz
           LOOSE_TS=0
           HAS_LOOSE=false
           if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
@@ -67,7 +62,6 @@ jobs:
             mkdir -p _latest_build
             unzip -q "$NEWEST_ZIP" -d _latest_build
 
-            # Ubicar automáticamente la carpeta donde está settings.gradle(.kts)
             SETTINGS_FILE=$(find _latest_build -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1)
             if [ -z "$SETTINGS_FILE" ]; then
               echo "::error::No se encontró settings.gradle(.kts) dentro de $NEWEST_ZIP"
@@ -84,19 +78,29 @@ jobs:
             VERSION_TAG="ExpressiveCapsule"
             SOURCE_DESC="Código fuente en raíz del repositorio"
           else
-            echo "::error::No se encontró ningún archivo .zip ni un proyecto Android (settings.gradle.kts) en el repositorio."
+            echo "::error::No se encontró ningún archivo .zip ni un proyecto Android en el repositorio."
             exit 1
+          fi
+
+          if [ -f "$BUILD_DIR/app/capsule-personal.jks" ]; then
+            GRADLE_TASK="assembleRelease"
+            APK_REL="app/build/outputs/apk/release/app-release.apk"
+          else
+            GRADLE_TASK="assembleDebug"
+            APK_REL="app/build/outputs/apk/debug/app-debug.apk"
           fi
 
           echo "build_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
           echo "version_tag=$VERSION_TAG" >> "$GITHUB_OUTPUT"
           echo "source_desc=$SOURCE_DESC" >> "$GITHUB_OUTPUT"
+          echo "gradle_task=$GRADLE_TASK" >> "$GITHUB_OUTPUT"
+          echo "apk_rel=$APK_REL" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Versión detectada para compilar"
             echo "- **Archivo / origen:** \`$SOURCE_DESC\`"
-            echo "- **Etiqueta de versión:** \`$VERSION_TAG\`"
-            echo "- **Directorio de compilación:** \`$BUILD_DIR\`"
+            echo "- **Etiqueta:** \`$VERSION_TAG\`"
+            echo "- **Tipo de compilación:** \`$GRADLE_TASK\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Configurar JDK 17
@@ -112,7 +116,7 @@ jobs:
 
       - name: Compilar APK de la versión más nueva
         working-directory: ${{ steps.detect.outputs.build_dir }}
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: gradle ${{ steps.detect.outputs.gradle_task }} --no-daemon --stacktrace
 
       - name: Preparar APK con nombre de versión
         id: pack
@@ -121,7 +125,7 @@ jobs:
           set -euo pipefail
           BUILD_DIR="${{ steps.detect.outputs.build_dir }}"
           VERSION_TAG="${{ steps.detect.outputs.version_tag }}"
-          APK_SRC="$BUILD_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          APK_SRC="$BUILD_DIR/${{ steps.detect.outputs.apk_rel }}"
 
           if [ ! -f "$APK_SRC" ]; then
             echo "::error::No se encontró el APK generado en $APK_SRC"
@@ -150,4 +154,4 @@ jobs:
           TAG="build-${{ github.run_number }}"
           gh release create "$TAG" "${{ steps.pack.outputs.apk_path }}" \
             --title "${{ steps.detect.outputs.version_tag }} (Build #${{ github.run_number }})" \
-            --notes "Compilado automáticamente desde \`${{ steps.detect.outputs.source_desc }}\`."
+            --notes "Compilado automáticamente desde \`${{ steps.detect.outputs.source_desc }}\` (${{ steps.detect.outputs.gradle_task }})."
