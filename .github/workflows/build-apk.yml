@@ -1,0 +1,153 @@
+name: Auto Build Latest APK
+
+on:
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - 'README.md'
+      - '*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Si subes una versión más nueva mientras otra aún está compilando,
+# cancela la anterior y compila solo la más reciente.
+concurrency:
+  group: build-latest-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-latest:
+    name: Compilar versión más nueva (APK)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio con historial (para detectar la versión más nueva)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detectar automáticamente la versión más nueva de la app
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NEWEST_ZIP=""
+          NEWEST_ZIP_TS=0
+
+          # Buscar todos los .zip en el repositorio (raíz o subcarpetas)
+          while IFS= read -r -d '' zipfile; do
+            zip_clean="${zipfile#./}"
+            ts=$(git log -1 --format="%ct" -- "$zip_clean" 2>/dev/null || echo 0)
+            ts=${ts:-0}
+            if [ "$ts" -gt "$NEWEST_ZIP_TS" ]; then
+              NEWEST_ZIP_TS="$ts"
+              NEWEST_ZIP="$zip_clean"
+            elif [ "$ts" -eq "$NEWEST_ZIP_TS" ] && [ -n "$NEWEST_ZIP" ]; then
+              # Si se subieron en el mismo commit, elegir el número de versión más alto (ej: v2 > v1)
+              HIGHER=$(printf '%s\n%s\n' "$NEWEST_ZIP" "$zip_clean" | sort -V | tail -n 1)
+              NEWEST_ZIP="$HIGHER"
+            fi
+          done < <(find . -path './.git' -prune -o -type f -iname '*.zip' -print0)
+
+          # Revisar si también existen archivos sueltos del proyecto en la raíz
+          LOOSE_TS=0
+          HAS_LOOSE=false
+          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            HAS_LOOSE=true
+            LOOSE_TS=$(git log -1 --format="%ct" -- app build.gradle.kts build.gradle settings.gradle.kts settings.gradle 2>/dev/null || echo 0)
+            LOOSE_TS=${LOOSE_TS:-0}
+          fi
+
+          if [ -n "$NEWEST_ZIP" ] && { [ "$HAS_LOOSE" = false ] || [ "$NEWEST_ZIP_TS" -ge "$LOOSE_TS" ]; }; then
+            echo ">>> Versión más nueva detectada (ZIP): $NEWEST_ZIP"
+            rm -rf _latest_build
+            mkdir -p _latest_build
+            unzip -q "$NEWEST_ZIP" -d _latest_build
+
+            # Ubicar automáticamente la carpeta donde está settings.gradle(.kts)
+            SETTINGS_FILE=$(find _latest_build -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1)
+            if [ -z "$SETTINGS_FILE" ]; then
+              echo "::error::No se encontró settings.gradle(.kts) dentro de $NEWEST_ZIP"
+              exit 1
+            fi
+
+            BUILD_DIR=$(dirname "$SETTINGS_FILE")
+            BASE_NAME=$(basename "$NEWEST_ZIP" .zip)
+            VERSION_TAG=$(echo "$BASE_NAME" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')
+            SOURCE_DESC="$NEWEST_ZIP"
+          elif [ "$HAS_LOOSE" = true ]; then
+            echo ">>> Versión más nueva detectada (archivos del repositorio)"
+            BUILD_DIR="."
+            VERSION_TAG="ExpressiveCapsule"
+            SOURCE_DESC="Código fuente en raíz del repositorio"
+          else
+            echo "::error::No se encontró ningún archivo .zip ni un proyecto Android (settings.gradle.kts) en el repositorio."
+            exit 1
+          fi
+
+          echo "build_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+          echo "version_tag=$VERSION_TAG" >> "$GITHUB_OUTPUT"
+          echo "source_desc=$SOURCE_DESC" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Versión detectada para compilar"
+            echo "- **Archivo / origen:** \`$SOURCE_DESC\`"
+            echo "- **Etiqueta de versión:** \`$VERSION_TAG\`"
+            echo "- **Directorio de compilación:** \`$BUILD_DIR\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configurar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Configurar Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Compilar APK de la versión más nueva
+        working-directory: ${{ steps.detect.outputs.build_dir }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Preparar APK con nombre de versión
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR="${{ steps.detect.outputs.build_dir }}"
+          VERSION_TAG="${{ steps.detect.outputs.version_tag }}"
+          APK_SRC="$BUILD_DIR/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::No se encontró el APK generado en $APK_SRC"
+            exit 1
+          fi
+
+          mkdir -p dist
+          APK_NAME="${VERSION_TAG}-build${{ github.run_number }}.apk"
+          cp "$APK_SRC" "dist/$APK_NAME"
+
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_path=dist/$APK_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Subir APK como Artefacto descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.detect.outputs.version_tag }}-build${{ github.run_number }}-APK
+          path: ${{ steps.pack.outputs.apk_path }}
+          retention-days: 30
+
+      - name: Publicar APK directo en GitHub Releases (descarga sin descomprimir)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" "${{ steps.pack.outputs.apk_path }}" \
+            --title "${{ steps.detect.outputs.version_tag }} (Build #${{ github.run_number }})" \
+            --notes "Compilado automáticamente desde \`${{ steps.detect.outputs.source_desc }}\`."
